@@ -1,0 +1,55 @@
+name: Test Tourisme Maskinongé API
+
+on:
+  workflow_dispatch:
+
+jobs:
+  transform:
+    runs-on: ubuntu-latest
+    container:
+      image: ontotext/refine:1.2.1
+      options: --user root
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install requirements
+        run: apk update && apk add curl util-linux jq
+
+      - name: Start OntoRefine
+        run: |
+          /opt/ontorefine/dist/bin/ontorefine &
+          for i in $(seq 1 60); do
+            curl -fs http://localhost:7333 >/dev/null && exit 0
+            sleep 2
+          done
+          exit 1
+
+      - name: Fetch API
+        run: |
+          curl -fsSL \
+            'https://tourismemaskinonge.com/wp-json/d811ba80f13f550901a/v2/events' \
+            -o data.json
+
+          jq -e 'type == "array" and length > 0' data.json
+          echo "Records: $(jq length data.json)"
+          echo "Unique IDs: $(jq '[.[].id] | unique | length' data.json)"
+
+      - name: Transform into RDF
+        run: |
+          mkdir -p outputs
+          /opt/ontorefine/dist/bin/ontorefine-cli \
+            transform data.json \
+            -u http://localhost:7333 \
+            --configurations ontorefine-config.json \
+            -f json > outputs/events.ttl
+          test -s outputs/events.ttl
+          wc -l outputs/events.ttl
+
+      - name: Upload results
+        uses: actions/upload-artifact@v5
+        with:
+          name: maskinonge-test
+          path: |
+            data.json
+            outputs/events.ttl

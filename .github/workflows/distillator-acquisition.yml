@@ -1,0 +1,91 @@
+name: Maskinonge acquisition candidate
+on:
+  workflow_dispatch:
+    inputs:
+      refresh_cycle_id:
+        description: Condenser refresh-only cycle ID (positive integer)
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  transform:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    container:
+      image: ontotext/refine:1.2.1
+      options: --user root
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install requirements
+        run: apk update && apk add curl util-linux jq python3
+      - name: Start OntoRefine
+        run: |
+          /opt/ontorefine/dist/bin/ontorefine &
+          for i in $(seq 1 60); do
+            curl -fs http://localhost:7333 >/dev/null && exit 0
+            sleep 2
+          done
+          exit 1
+      - name: Fetch API
+        env:
+          CYCLE_ID: ${{ inputs.refresh_cycle_id }}
+        run: |
+          python3 -c 'import os; assert int(os.environ["CYCLE_ID"]) > 0'
+          date -u +%Y-%m-%dT%H:%M:%SZ > started.txt
+          curl -fsS --connect-timeout 15 --max-time 120 --max-filesize 16777216 \
+            'https://tourismemaskinonge.com/wp-json/d811ba80f13f550901a/v2/events' -o source.json
+          test "$(wc -c < source.json)" -le 16777216
+          python3 scripts/acquisition.py prepare source.json data.json
+      - name: Transform into RDF
+        run: |
+          mkdir -p outputs
+          if [ "$(jq length data.json)" = 0 ]; then
+            echo '# No eligible source records' > outputs/events.ttl
+          else
+            /opt/ontorefine/dist/bin/ontorefine-cli transform data.json \
+              -u http://localhost:7333 --configurations ontorefine-config.json -f json > outputs/events.ttl
+            test -s outputs/events.ttl
+          fi
+          test "$(wc -c < outputs/events.ttl)" -le 16777216
+      - uses: actions/upload-artifact@v5
+        with:
+          name: candidate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            source.json
+            started.txt
+            outputs/events.ttl
+          if-no-files-found: error
+          retention-days: 3
+  account:
+    needs: transform
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
+        with:
+          name: candidate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: candidate
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install rdflib==7.1.4
+      - run: python -m unittest discover -s scripts -p 'test_*.py'
+      - name: Account for source records
+        env:
+          CYCLE_ID: ${{ inputs.refresh_cycle_id }}
+        run: |
+          mkdir -p result
+          cp candidate/outputs/events.ttl result/events.ttl
+          python scripts/acquisition.py account candidate/source.json result/events.ttl "$(cat candidate/started.txt)" "$CYCLE_ID" "$GITHUB_RUN_ID:$GITHUB_RUN_ATTEMPT" result/result.json outcomes.json
+      - uses: actions/upload-artifact@v5
+        with:
+          name: distillator-result-${{ github.run_id }}-${{ github.run_attempt }}
+          path: result/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v5
+        with:
+          name: outcomes-${{ github.run_id }}-${{ github.run_attempt }}
+          path: outcomes.json
+          if-no-files-found: error
